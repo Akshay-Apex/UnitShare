@@ -448,6 +448,8 @@ function setEntryMode(mode) {
   getElement('autoPanel').classList.toggle('hidden', mode !== 'auto');
   getElement('manualIntroPanel').classList.toggle('hidden', mode !== 'manual');
 
+  updateManualModeFields();
+
   if (mode === 'manual') {
     clearTempSessionData();
   }
@@ -1081,3 +1083,17 @@ document.addEventListener('DOMContentLoaded', () => {
   setEntryMode('auto');
   applyModeConstraints();
 });
+
+
+
+// Manual mode Field hiding 
+function updateManualModeFields() {
+  const modeDropdown = document.getElementById('entryModeSelect');
+
+  if (!modeDropdown) return;
+
+  const isManual = modeDropdown.value === 'manual';
+
+  document.getElementById('facReferenceField').hidden = isManual;
+  document.getElementById('othersReferenceField').hidden = isManual;
+}

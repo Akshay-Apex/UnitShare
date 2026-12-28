@@ -119,10 +119,54 @@
             <div class="input-group-heading"><span class="group-step">01</span><div><h3>Main bill details</h3><p>Values used directly by the two-floor split.</p></div></div>
             <div class="grid"><div><label for="in_total">Total Bill Payable (₹) <span class="required-mark">*</span></label><input type="number" step="0.01" id="in_total" /></div><div><label for="in_fc">Fixed Charge / FC (₹) <span class="required-mark">*</span></label><input type="number" step="0.01" id="in_fc" /></div><div><label for="in_units">Total Main Meter Units <span class="required-mark">*</span></label><input type="number" step="1" id="in_units" /></div></div>
           </section>
+          
+
           <section class="input-group-box energy-group">
-            <div class="optional-group-heading"><span class="optional-pill">OPTIONAL</span><div><h3>Bill reference details</h3><p>Not needed for the split. Add these only if you want reference values included in the report.</p></div></div>
-            <div class="grid optional-reference-grid"><div><label for="in_split_ec">Energy Charge (EC) ₹ <span class="optional-inline">Optional</span></label><input type="number" step="0.01" id="in_split_ec" /></div><div><label for="in_split_fac">FAC ₹ <span class="optional-inline">Optional</span></label><input type="number" step="0.01" id="in_split_fac" /></div><div><label for="in_split_tax">Tax amount ₹ <span class="optional-inline">Optional</span></label><input type="number" step="0.01" id="in_split_tax" /></div><div><label for="in_split_others">Others / subsidy ₹ <span class="optional-inline">Optional</span></label><input type="number" step="0.01" id="in_split_others" /></div></div>
+            <div class="optional-group-heading">
+              <span class="optional-pill">OPTIONAL</span>
+              <div>
+                <h3>Bill reference details</h3>
+                <p>Not needed for the split. Add these only if you want reference values included in the report.</p>
+              </div>
+            </div>
+
+            <div class="grid optional-reference-grid">
+              <div>
+                <label for="in_split_ec">
+                  Energy Charge (EC) ₹
+                  <span class="optional-inline">Optional</span>
+                </label>
+                <input type="number" step="0.01" id="in_split_ec" />
+              </div>
+
+              <div>
+                <label for="in_split_tax">
+                  Tax amount ₹
+                  <span class="optional-inline">Optional</span>
+                </label>
+                <input type="number" step="0.01" id="in_split_tax" />
+              </div>
+
+              <div id="facReferenceField">
+                <label for="in_split_fac">
+                  FAC ₹
+                  <span class="optional-inline">Optional</span>
+                </label>
+                <input type="number" step="0.01" id="in_split_fac" />
+              </div>
+
+
+              <div id="othersReferenceField">
+                <label for="in_split_others">
+                  Others / subsidy ₹
+                  <span class="optional-inline">Optional</span>
+                </label>
+                <input type="number" step="0.01" id="in_split_others" />
+              </div>
+            </div>
           </section>
+
+
           <section class="input-group-box selected-floor-group">
             <div class="input-group-heading"><span class="group-step">02</span><div><h3>Selected floor · Meter entry</h3><p><span class="required-mark">*</span> Required — enter readings or consumption for the floor you are billing.</p></div></div>
             <div class="submeter-mode"><label for="submeterEntryMode">Entry method <span class="required-mark">*</span></label><select id="submeterEntryMode"><option value="readings" selected>Previous & current readings · Calculate difference</option><option value="direct">Direct consumption entry · Enter units consumed</option></select></div>
