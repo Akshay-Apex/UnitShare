@@ -24,6 +24,10 @@ function destroyCharts() {
   primaryChart = null; secondaryChart = null;
 }
 
+export function clearCharts() {
+  destroyCharts();
+}
+
 export function renderCharts(calc, primaryCanvas, secondaryCanvas, secondaryWrapper) {
   if (!window.Chart) throw new Error('Chart.js library failed to load. Please check your internet connection.');
   if (!calc || !primaryCanvas || !secondaryCanvas || !secondaryWrapper) throw new Error('Chart rendering received invalid input.');
@@ -54,7 +58,7 @@ export function renderCharts(calc, primaryCanvas, secondaryCanvas, secondaryWrap
     options: {
       ...chartBase(), indexAxis: 'y',
       scales: {
-        x: { stacked: true, beginAtZero: true, grid: { color: '#edf1f6' }, ticks: { color: '#526176', callback: value => INR(value) } },
+        x: { stacked: true, beginAtZero: true, grid: { color: '#edf1f6' }, ticks: { color: '#526176', minRotation: 45, maxRotation: 45, callback: value => INR(value) } },
         y: { stacked: true, grid: { display: false }, ticks: { color: '#25364d', font: { weight: '700', size: 12 } } }
       },
       plugins: { ...chartBase().plugins, title: { display: true, text: 'Payable amount by floor', color: '#172b4d', font: { family: 'Noto Sans', size: 15, weight: '700' } }, tooltip: { ...chartBase().plugins.tooltip, callbacks: { label: ctx => `${ctx.dataset.label}: ${INR(ctx.raw)}`, footer: items => `Total: ${INR(items.reduce((sum, item) => sum + item.raw, 0))}` } } }

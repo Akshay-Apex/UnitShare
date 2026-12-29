@@ -30,6 +30,10 @@ export function buildReportTablesHTML(c) {
   const ec = number(b.ec);
   const tax = number(b.tax);
   const variableBill = Number(c.total) - Number(c.fc);
+  // An omitted Others value is reported as zero without changing the bill input.
+  const signedOthers = number(b.others) ?? 0;
+  const reportTotal = number(c.total);
+  const beforeDeduction = reportTotal === null ? null : reportTotal + Math.abs(signedOthers);
   const inferredTaxRate = tax !== null && ec !== null && ec > 0 ? tax / ec * 100 : null;
   const inferredEnergyPrice = ec !== null && units > 0 ? ec / units : null;
   const roundedSelected = roundRupee(c.selectedTotal), roundedInferred = roundRupee(c.inferredTotal);
@@ -39,7 +43,16 @@ export function buildReportTablesHTML(c) {
 
 
   return `
-    <section class="report-section report-summary-section"><h4>Split overview</h4><div class="report-kpis"><div><span>Total bill payable</span><b>${money(c.total)}</b></div><div><span>Total main-meter units</span><b>${units.toLocaleString('en-IN')} units</b></div><div><span>Variable bill</span><b>${money(variableBill)}</b></div><div><span>Rate per unit</span><b>${money(c.netRatePerUnit)} / unit</b></div></div></section>
+    <section class="report-section report-summary-section"><h4>Split overview</h4><div class="report-kpis">
+      <div><span>Total bill payable</span><b>${money(c.total)}</b></div>
+      <div><span>Energy charge (EC)</span><b>${money(ec)}</b></div>
+      <div><span>Fixed charge (FC)</span><b>${money(c.fc)}</b></div>
+      <div><span>FAC</span><b>${money(b.fac)}</b></div>
+      <div><span>Variable rate per unit</span><b>${money(c.netRatePerUnit)} / unit</b></div>
+      <div><span>Variable bill</span><b>${money(variableBill)}</b></div>
+      <div><span>Others</span><b>${money(signedOthers)}</b></div>
+      <div><span>Amount before deduction / subsidy</span><b>${money(beforeDeduction)}</b></div>
+    </div></section>
 
     <section class="report-section"><h4>Tax & unit price details</h4><div class="report-detail-grid">
       <article class="report-detail tax-detail"><h5>Tax details</h5>
@@ -62,9 +75,9 @@ export function buildReportTablesHTML(c) {
 
     <section class="report-section formula-section"><h4>Bill split formula</h4><div class="formula-card formula-list">
       <div class="formula-step"><b>1. Variable bill</b><code>VARIABLE_BILL = TOTAL − FC</code></div>
-      <div class="formula-step"><b>2. Rate per unit</b><code>RATE_PER_UNIT = VARIABLE_BILL ÷ TOTAL_UNITS</code></div>
+      <div class="formula-step"><b>2. Variable rate per unit</b><code>VAR_RATE_PER_UNIT = VARIABLE_BILL ÷ TOTAL_UNITS</code></div>
       <div class="formula-step"><b>3. Fixed share per floor</b><code>FIXED_SHARE = FC ÷ 2</code></div>
-      <div class="formula-step"><b>4. Floor payable amount</b><code>FLOOR_TOTAL = FIXED_SHARE + (FLOOR_UNITS × RATE_PER_UNIT)</code></div>
+      <div class="formula-step"><b>4. Floor payable amount</b><code>FLOOR_TOTAL = FIXED_SHARE + (FLOOR_UNITS × VAR_RATE_PER_UNIT)</code></div>
     </div><p>Each floor's exact amount is shown above. Rounded amounts use standard mathematical rounding to the nearest whole rupee.</p></section>
   `;
 }

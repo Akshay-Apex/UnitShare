@@ -1,20 +1,22 @@
 
-import { scanElectricityBill, warmupPaddleOCR } from './ocr.js';
+import { scanElectricityBill, warmupPaddleOCR } from './ocr.js?v=20261229-16';
 import { computeBillSplit } from './calculator.js';
-import { renderCharts, getPrimaryChartImage, getSecondaryChartImage } from './charts.js';
+import { renderCharts, clearCharts, getPrimaryChartImage, getSecondaryChartImage } from './charts.js';
 import {
   buildReportMetadata,
   buildReportTablesHTML,
   exportReportPDF
-} from './report.js?v=20261228-3';
+} from './report.js?v=20261229-5';
 
 const state = {
   entryMode: 'auto',
   tempScannedData: null,
   lastCalc: null,
+  reportGenerated: false,
   reportFilename: 'UnitShare_Report.pdf',
   previewUrl: null,
   scanRequestId: 0,
+  scanInProgress: false,
   zoomScale: 1,
   zoomX: 0,
   zoomY: 0,
@@ -29,6 +31,26 @@ const state = {
 // --------------------------------------------------
 // Helpers
 // --------------------------------------------------
+
+function updateOCRExecutionStatus(backend, message = '', fallbackReason = null) {
+  const status = getElement('ocrEngineStatus');
+  const tag = getElement('ocrEngineStatusTag');
+  const normalized = backend === 'webgpu' ? 'webgpu' : backend === 'wasm' ? 'wasm' : 'auto';
+
+  status.classList.remove('engine-gpu', 'engine-cpu', 'engine-auto', 'engine-fallback');
+  status.classList.add(normalized === 'webgpu' ? 'engine-gpu' : normalized === 'wasm' ? 'engine-cpu' : 'engine-auto');
+  if (fallbackReason) status.classList.add('engine-fallback');
+
+  tag.textContent = normalized === 'webgpu' ? 'GPU · WEBGPU' : normalized === 'wasm' ? 'CPU · WASM' : 'AUTO';
+  status.querySelector('[data-engine-message]').textContent = message || (
+    normalized === 'webgpu' ? 'Running OCR on WebGPU.' :
+    normalized === 'wasm' ? 'Running OCR on CPU/WASM.' :
+    'OCR provider will be confirmed by the runtime.'
+  );
+  if (fallbackReason) {
+    status.querySelector('[data-engine-message]').textContent = `CPU/WASM fallback · ${fallbackReason}`;
+  }
+}
 
 function getElement(id) {
   const element = document.getElementById(id);
@@ -59,6 +81,15 @@ function formatCurrency(value) {
 
   const amount = Number(value);
   return amount < 0 ? `−₹${Math.abs(amount).toFixed(2)}` : `₹${amount.toFixed(2)}`;
+}
+
+function updateBeforeDeductionPreview() {
+  const total = readNumber('in_total');
+  const enteredOthers = readNumber('in_split_others');
+  // Missing Others is zero for this reporting-only value; keep the input itself blank.
+  const others = enteredOthers ?? 0;
+  const value = total === null ? null : total + Math.abs(others);
+  getElement('beforeDeductionPreview').textContent = value === null ? '—' : formatCurrency(value);
 }
 
 function formatOCRValue(value) {
@@ -94,6 +125,24 @@ function setPreview(file) {
   preview.src = state.previewUrl;
 }
 
+function setUploadScanning(isScanning) {
+  state.scanInProgress = isScanning;
+  const input = getElement('billImageInput');
+  const zone = input.closest('.upload-zone');
+  const help = getElement('uploadHelp');
+
+  input.disabled = isScanning;
+  zone.classList.toggle('is-disabled', isScanning);
+  zone.setAttribute('aria-disabled', String(isScanning));
+  zone.title = isScanning ? 'Upload is disabled until the current bill finishes scanning.' : '';
+  help.textContent = isScanning
+    ? 'Upload disabled while this bill is being scanned.'
+    : 'JPG, PNG or WEBP · Click to browse';
+  // The mode selector intentionally remains enabled during OCR. Changing
+  // modes invalidates the current scan; its eventual result is ignored.
+  getElement('entryModeSelect').disabled = false;
+}
+
 function getLocalDateParts() {
   const today = new Date();
 
@@ -112,14 +161,6 @@ function getLocalDateParts() {
 // --------------------------------------------------
 
 function showView(viewId) {
-  document.querySelectorAll('.view').forEach(view => {
-    view.classList.add('hidden');
-  });
-
-  document.querySelectorAll('.nav-btn').forEach(button => {
-    button.classList.remove('active');
-  });
-
   const view = document.getElementById(viewId);
   const navButton = document.querySelector(
     `.nav-btn[data-view="${viewId}"]`
@@ -128,6 +169,17 @@ function showView(viewId) {
   if (!view || !navButton) {
     throw new Error(`Cannot navigate to ${viewId}.`);
   }
+  // Check access before hiding the current view; a locked destination must
+  // never leave the application showing a blank page.
+  if (navButton.disabled) return;
+
+  document.querySelectorAll('.view').forEach(item => {
+    item.classList.add('hidden');
+  });
+
+  document.querySelectorAll('.nav-btn').forEach(button => {
+    button.classList.remove('active');
+  });
 
   view.classList.remove('hidden');
   navButton.classList.add('active');
@@ -138,11 +190,12 @@ function showView(viewId) {
 // Session reset
 // --------------------------------------------------
 
-function clearTempSessionData() {
+function clearTempSessionData({ preserveUpload = false } = {}) {
   state.scanRequestId++;
 
   state.tempScannedData = null;
   state.lastCalc = null;
+  delete window.ocrDebugResult;
 
   [
     'in_total',
@@ -164,24 +217,51 @@ function clearTempSessionData() {
   });
 
   getElement('in_tax_pct').value = '';
+  getElement('calcModeSelect').value = 'split';
   state.taxDerivedField = null;
   state.taxOutputField = null;
   state.taxInputOrder = [];
   ['in_ec', 'in_tax_amount', 'in_tax_pct'].forEach(id => getElement(id).classList.remove('tax-derived-value'));
   getElement('inferredHouseUnits').value = '';
   getElement('submeterEntryMode').value = 'readings';
+  getElement('selectedHouseUnits').readOnly = true;
+  getElement('selectedFloor').value = 'First_Floor';
   getElement('readingEntryFields').classList.remove('hidden');
 
   getElement('verifyBox').classList.add('hidden');
   getElement('ocrStatus').classList.add('hidden');
+  OCR_REVIEW_FIELDS.forEach(({ id }) => {
+    const field = getElement(id);
+    field.value = '';
+    field.readOnly = false;
+    field.classList.remove('user-edited', 'confidence-low', 'confidence-midlow', 'confidence-midhigh', 'confidence-high');
+    delete field.dataset.originalValue;
+    field.removeAttribute('title');
+  });
+  getElement('validationList').innerHTML = '';
+  getElement('validationSummary').textContent = 'Waiting for values';
+  ['actualTaxAmount', 'inferredTaxRate', 'actualUnitPrice', 'totalUnitsMetric'].forEach(id => { getElement(id).textContent = '—'; });
+  getElement('summaryOutput').innerHTML = '';
+  getElement('insightsDetails').innerHTML = '';
+  getElement('btnOpenReportModal').classList.add('hidden');
+  getElement('repTablesContainer').innerHTML = '';
+  getElement('repChartImg').removeAttribute('src');
+  getElement('repChartImgSecondary').removeAttribute('src');
+  getElement('repPeriodText').textContent = 'Billing Period: --';
+  getElement('repDateText').textContent = '--';
+  getElement('secondaryChartBox').classList.remove('hidden');
+  clearCharts();
 
-  getElement('billImageInput').value = '';
+  if (!preserveUpload) {
+    getElement('billImageInput').value = '';
+    setPreview(null);
+  }
 
-  setPreview(null);
-
+  state.reportGenerated = false;
   ['navCalc', 'navResults', 'navReport'].forEach(id => {
     getElement(id).disabled = true;
   });
+  updateBeforeDeductionPreview();
 }
 
 // --------------------------------------------------
@@ -216,7 +296,7 @@ function closeEnough(a, b, tolerance = 0.02) {
 
 function renderValidationItem(title, formula, status) {
   const stateLabel = status.state === 'pass'
-    ? 'Passed'
+    ? 'Verified'
     : status.state === 'fail'
       ? 'Check values'
       : 'Incomplete';
@@ -236,50 +316,60 @@ function updateOCRValidations() {
     total: getReviewNumber('ocr_total'), lessedCons: getReviewNumber('ocr_lessedCons'), netCons: getReviewNumber('ocr_netCons')
   };
   const checks = [];
-  const add = (name, expression, explanation, valid, complete) => {
+  const add = (name, calculation, reference, explanation, valid, complete) => {
     const status = !complete ? 'inconclusive' : valid ? 'pass' : 'fail';
-    checks.push({ name, expression, explanation, status });
+    checks.push({ name, calculation, reference, explanation, status });
   };
 
   const meterComplete = [v.finalRead, v.initialRead, v.units].every(x => x !== null);
   const meterDifference = meterComplete ? v.finalRead - v.initialRead : null;
-  add('Meter consumption', 'FINAL_READ − INITIAL_READ = UNITS',
-    meterComplete ? `${v.finalRead} − ${v.initialRead} = ${meterDifference.toFixed(2)} units. Compared with bill consumption: ${v.units} units.` : 'Requires Final Read, Init Read and Consumption.',
+  add('Meter consumption',
+    meterComplete ? `${v.finalRead} − ${v.initialRead} = ${meterDifference.toFixed(2)} units` : '—',
+    meterComplete ? `Bill consumption: ${v.units} units.` : 'Bill consumption: —',
+    meterComplete ? (closeEnough(meterDifference, v.units, 0.01) ? 'The calculated consumption matches the bill.' : 'The calculated consumption does not match the bill.') : 'Requires Final Read, Init Read and Consumption.',
     meterComplete && closeEnough(meterDifference, v.units, 0.01), meterComplete);
 
   const lessedComplete = [v.units, v.lessedCons, v.netCons].every(x => x !== null);
   const netCalculated = lessedComplete ? v.units - v.lessedCons : null;
-  add('Net consumption', 'UNITS − LESSED_CONS = NET_CONS',
-    lessedComplete ? `${v.units} − ${v.lessedCons} = ${netCalculated.toFixed(2)} units. Compared with bill net consumption: ${v.netCons} units.` : 'Requires Consumption, Lessed Cons and Net Cons.',
+  add('Net consumption',
+    lessedComplete ? `${v.units} − ${v.lessedCons} = ${netCalculated.toFixed(2)} units` : '—',
+    lessedComplete ? `Bill net consumption: ${v.netCons} units.` : 'Bill net consumption: —',
+    lessedComplete ? (closeEnough(netCalculated, v.netCons, 0.01) ? 'The calculated net consumption matches the bill.' : 'The calculated net consumption does not match the bill.') : 'Requires Consumption, Lessed Cons and Net Cons.',
     lessedComplete && closeEnough(netCalculated, v.netCons, 0.01), lessedComplete);
 
   const financialComplete = [v.total, v.fc, v.ec, v.fac, v.tax, v.others].every(x => x !== null);
   const totalCalculated = financialComplete ? v.fc + v.ec + v.fac + v.tax + v.others : null;
-  add('Bill component total', 'FC + EC + FAC + TAX + OTHERS = TOTAL',
-    financialComplete ? `₹${v.fc.toFixed(2)} + ₹${v.ec.toFixed(2)} + ₹${v.fac.toFixed(2)} + ₹${v.tax.toFixed(2)} + (${formatCurrency(v.others)}) = ₹${totalCalculated.toFixed(2)}. Compared with bill total: ₹${v.total.toFixed(2)}.` : 'Requires FC, EC, FAC, Tax, Others and Total.',
+  add('Bill component total',
+    financialComplete ? `${formatCurrency(v.fc)} + ${formatCurrency(v.ec)} + ${formatCurrency(v.fac)} + ${formatCurrency(v.tax)} + (${formatCurrency(v.others)}) = ${formatCurrency(totalCalculated)}` : '—',
+    financialComplete ? `Bill total: ${formatCurrency(v.total)}.` : 'Bill total: —',
+    financialComplete ? (closeEnough(totalCalculated, v.total) ? 'The calculated component total matches the bill.' : 'The calculated component total does not match the bill.') : 'Requires FC, EC, FAC, Tax, Others and Total.',
     financialComplete && closeEnough(totalCalculated, v.total), financialComplete);
 
   const taxComplete = financialComplete;
   const taxCalculated = taxComplete ? (v.total - v.others) - (v.fc + v.ec + v.fac) : null;
-  add('Tax cross-check', '(TOTAL − OTHERS) − (FC + EC + FAC) = TAX',
-    taxComplete ? `(₹${v.total.toFixed(2)} − (${formatCurrency(v.others)})) − (₹${v.fc.toFixed(2)} + ₹${v.ec.toFixed(2)} + ₹${v.fac.toFixed(2)}) = ₹${taxCalculated.toFixed(2)}. Compared with extracted TAX: ₹${v.tax.toFixed(2)}.` : 'Requires all financial components.',
+  add('Tax cross-check',
+    taxComplete ? `(${formatCurrency(v.total)} − (${formatCurrency(v.others)})) − (${formatCurrency(v.fc)} + ${formatCurrency(v.ec)} + ${formatCurrency(v.fac)}) = ${formatCurrency(taxCalculated)}` : '—',
+    taxComplete ? `Extracted tax: ${formatCurrency(v.tax)}.` : 'Extracted tax: —',
+    taxComplete ? (closeEnough(taxCalculated, v.tax) ? 'The calculated tax matches the extracted tax.' : 'The calculated tax does not match the extracted tax.') : 'Requires all financial components.',
     taxComplete && closeEnough(taxCalculated, v.tax), taxComplete);
 
   const fcCalculated = taxComplete ? (v.total - v.others) - (v.ec + v.fac + v.tax) : null;
-  add('Fixed charge cross-check', '(TOTAL − OTHERS) − (EC + FAC + TAX) = FC',
-    taxComplete ? `(₹${v.total.toFixed(2)} − (${formatCurrency(v.others)})) − (₹${v.ec.toFixed(2)} + ₹${v.fac.toFixed(2)} + ₹${v.tax.toFixed(2)}) = ₹${fcCalculated.toFixed(2)}. Compared with bill FC: ₹${v.fc.toFixed(2)}.` : 'Requires all financial components.',
+  add('Fixed charge cross-check',
+    taxComplete ? `(${formatCurrency(v.total)} − (${formatCurrency(v.others)})) − (${formatCurrency(v.ec)} + ${formatCurrency(v.fac)} + ${formatCurrency(v.tax)}) = ${formatCurrency(fcCalculated)}` : '—',
+    taxComplete ? `Bill fixed charge: ${formatCurrency(v.fc)}.` : 'Bill fixed charge: —',
+    taxComplete ? (closeEnough(fcCalculated, v.fc) ? 'The calculated fixed charge matches the bill.' : 'The calculated fixed charge does not match the bill.') : 'Requires all financial components.',
     taxComplete && closeEnough(fcCalculated, v.fc), taxComplete);
 
   getElement('validationList').innerHTML = checks.map(check => {
-    const label = check.status === 'pass' ? 'Passed' : check.status === 'fail' ? 'Check values' : 'Incomplete';
-    const explanation = check.status === 'inconclusive'
-      ? 'Enter the required bill values to run this check.'
-      : check.explanation;
+    const label = check.status === 'pass' ? 'Verified' : check.status === 'fail' ? 'Check values' : 'Incomplete';
     return `<article class="validation-item ${check.status}">
-      <span class="status">${label}</span>
-      <strong>${check.name}</strong>
-      <code class="validation-formula">${check.expression}</code>
-      <p class="validation-math">${explanation}</p>
+      <div class="validation-card-heading"><strong>${check.name}</strong><span class="status">${label}</span></div>
+      <span class="validation-detail-label">Calculation</span>
+      <code class="validation-formula">${check.calculation}</code>
+      <div class="validation-divider"></div>
+      <span class="validation-detail-label">Verification details</span>
+      <p class="validation-reference">${check.reference}</p>
+      <p class="validation-explanation">${check.explanation}</p>
     </article>`;
   }).join('');
 
@@ -289,8 +379,30 @@ function updateOCRValidations() {
   const summary = getElement('validationSummary');
   if (!completed) { summary.textContent = 'Waiting for values'; summary.className = 'validation-summary'; }
   else if (failed) { summary.textContent = `${failed} check${failed === 1 ? '' : 's'} need attention`; summary.className = 'validation-summary validation-failed'; }
-  else if (completed === checks.length) { summary.textContent = 'All checks passed'; summary.className = 'validation-summary validation-passed'; }
-  else { summary.textContent = `${passed} passed · ${checks.length - completed} incomplete`; summary.className = 'validation-summary'; }
+  else if (completed === checks.length) { summary.textContent = 'All checks verified'; summary.className = 'validation-summary validation-passed'; }
+  else { summary.textContent = `${passed} verified · ${checks.length - completed} incomplete`; summary.className = 'validation-summary'; }
+
+  // Overall success requires every required check to be complete and passing.
+  // Re-evaluate on every field edit so manual corrections update this banner.
+  const auditBadge = getElement('v_auditBadge');
+  const allChecksPassed = checks.length > 0 && checks.every(x => x.status === 'pass');
+  if (allChecksPassed) {
+    auditBadge.textContent = 'OCR arithmetic check passed · All required values are complete and verified.';
+    auditBadge.style.background = '#f0f8f4';
+    auditBadge.style.color = '#237b55';
+  } else if (failed > 0) {
+    auditBadge.textContent = completed < checks.length
+      ? 'OCR arithmetic check found a mismatch · Some checks are also incomplete.'
+      : 'OCR arithmetic check found a mismatch · Review the highlighted values.';
+    auditBadge.style.background = '#fff5f3';
+    auditBadge.style.color = '#bd4b3f';
+  } else {
+    auditBadge.textContent = completed > 0
+      ? 'OCR arithmetic check incomplete · Complete the missing values to verify all checks.'
+      : 'OCR arithmetic check pending · Complete the required values below.';
+    auditBadge.style.background = '#fff9ed';
+    auditBadge.style.color = '#a66a16';
+  }
 
   const actualEcPerUnit = v.ec !== null && v.units > 0 ? v.ec / v.units : null;
   const inferredTaxRate = v.tax !== null && v.ec !== null && v.ec > 0 ? v.tax / v.ec * 100 : null;
@@ -298,7 +410,7 @@ function updateOCRValidations() {
   getElement('inferredTaxRate').textContent = inferredTaxRate === null ? '—' : `${inferredTaxRate.toFixed(2)}%`;
   getElement('actualUnitPrice').textContent = actualEcPerUnit === null ? '—' : `${formatCurrency(actualEcPerUnit)} / unit`;
   getElement('totalUnitsMetric').textContent = v.units === null ? '—' : `${v.units.toLocaleString('en-IN')} units`;
-  return { ...v, validationRows: checks.map(x => ({ name: x.name, expression: x.expression, explanation: x.explanation, result: x.status })) };
+  return { ...v, validationRows: checks.map(x => ({ name: x.name, calculation: x.calculation, reference: x.reference, explanation: x.explanation, result: x.status })) };
 }
 
 function displayOCRResults(extracted) {
@@ -328,25 +440,8 @@ function displayOCRResults(extracted) {
     }
   });
 
-  const badge = getElement('v_auditBadge');
-  const arithmeticStatus = extracted.arithmeticStatus ??
-    (extracted.arithmeticValid === true ? 'passed'
-      : extracted.arithmeticValid === false ? 'failed' : 'not_checkable');
-
-  if (arithmeticStatus === 'passed') {
-    badge.textContent = 'OCR arithmetic check passed · Please review the extracted values below.';
-    badge.style.background = '#f0f8f4';
-    badge.style.color = '#237b55';
-  } else if (arithmeticStatus === 'failed') {
-    badge.textContent = 'OCR arithmetic check found a mismatch · Review the highlighted values.';
-    badge.style.background = '#fff5f3';
-    badge.style.color = '#bd4b3f';
-  } else {
-    badge.textContent = 'OCR arithmetic check is inconclusive · Some values may be missing.';
-    badge.style.background = '#fff9ed';
-    badge.style.color = '#a66a16';
-  }
-
+  // The audit banner is driven by live field validations, not the OCR
+  // engine's initial snapshot, which may only cover a subset of checks.
   updateOCRValidations();
 }
 
@@ -361,6 +456,7 @@ function approveExtractedData() {
   });
 
   populateFromTempScan();
+  updateBeforeDeductionPreview();
   getElement('navCalc').disabled = false;
   applyModeConstraints();
   showView('view-calc');
@@ -371,11 +467,22 @@ function approveExtractedData() {
 // --------------------------------------------------
 
 async function handleBillUpload(event) {
+  if (state.scanInProgress) {
+    event.target.value = '';
+    return;
+  }
+
   const file = event.target.files.item(0);
 
   if (!file) return;
+  // Allow the same image to be selected again later. The File object remains valid.
+  event.target.value = '';
 
+  // A new bill invalidates every value and every downstream section from
+  // the previous bill before the new OCR scan begins.
+  clearTempSessionData({ preserveUpload: true });
   const requestId = ++state.scanRequestId;
+  setUploadScanning(true);
 
   setPreview(file);
 
@@ -387,6 +494,7 @@ async function handleBillUpload(event) {
   getElement('verifyBox').classList.add('hidden');
 
   stage.textContent = 'Preparing bill image...';
+  updateOCRExecutionStatus('auto', 'Checking the OCR execution provider…');
   progress.textContent = '0%';
   getElement('ocrProgressBar').style.transform = 'scaleX(0)';
 
@@ -404,6 +512,9 @@ async function handleBillUpload(event) {
 
       if (details?.message) {
         stage.textContent = details.message;
+      }
+      if (details?.backend) {
+        updateOCRExecutionStatus(details.backend, details.engineLabel || '', details.fallbackReason || null);
       }
     });
     
@@ -435,6 +546,9 @@ async function handleBillUpload(event) {
     );
 
     setEntryMode('manual');
+  } finally {
+    // The picker becomes available only after this scan has fully settled.
+    setUploadScanning(false);
   }
 }
 
@@ -443,16 +557,18 @@ async function handleBillUpload(event) {
 // --------------------------------------------------
 
 function setEntryMode(mode) {
+  if (mode !== 'auto' && mode !== 'manual') return;
+
+  // Switching modes invalidates any in-flight OCR request immediately. The
+  // OCR engine may finish its current inference internally, but its progress,
+  // errors and results are ignored because clearTempSessionData increments
+  // scanRequestId. Keep the upload locked until that inference settles.
+  clearTempSessionData();
   state.entryMode = mode;
   getElement('entryModeSelect').value = mode;
   getElement('autoPanel').classList.toggle('hidden', mode !== 'auto');
   getElement('manualIntroPanel').classList.toggle('hidden', mode !== 'manual');
-
-  updateManualModeFields();
-
-  if (mode === 'manual') {
-    clearTempSessionData();
-  }
+  showView('view-source');
 }
 
 // --------------------------------------------------
@@ -517,7 +633,8 @@ function applyModeConstraints() {
   getElement('btnCalculate').classList.toggle('hidden', isTax);
   const canReport = !isTax && state.lastCalc?.mode === 'split';
   getElement('btnOpenReportModal').classList.toggle('hidden', !canReport);
-  getElement('navReport').disabled = !canReport;
+  // Report navigation stays locked until the user completes Generate Report.
+  getElement('navReport').disabled = !canReport || !state.reportGenerated;
 
   if (isTax) {
     // Tax calculation stays on this page. All three fields must remain editable:
@@ -637,19 +754,25 @@ function updateLiveTaxCalculation(changedId) {
 
 function updateFloorLabelsAndUnits() {
   const selectedFloor = getElement('selectedFloor').value;
+  const selectedGroup = getElement('selectedFloor').closest('.selected-floor-group');
+  selectedGroup.classList.toggle('floor-first-active', selectedFloor === 'First_Floor');
+  selectedGroup.classList.toggle('floor-ground-active', selectedFloor === 'GND_Floor');
+  getElement('selectedFloor').classList.toggle('floor-select-first', selectedFloor === 'First_Floor');
+  getElement('selectedFloor').classList.toggle('floor-select-ground', selectedFloor === 'GND_Floor');
+  const inferredGroup = getElement('inferredFloorDisplay').closest('.inferred-floor-group');
+  const inferredFloor = selectedFloor === 'GND_Floor' ? 'First_Floor' : 'GND_Floor';
+  inferredGroup.classList.toggle('floor-first-active', inferredFloor === 'First_Floor');
+  inferredGroup.classList.toggle('floor-ground-active', inferredFloor === 'GND_Floor');
 
-  const inferredFloor =
-    selectedFloor === 'GND_Floor'
-      ? 'First_Floor'
-      : 'GND_Floor';
-
-  getElement('inferredFloorDisplay').value = inferredFloor;
+  getElement('inferredFloorDisplay').value = inferredFloor === 'GND_Floor' ? 'Ground Floor' : 'First Floor';
+  const inferredName = inferredFloor === 'GND_Floor' ? 'Ground floor' : 'First floor';
+  getElement('inferredFloorHeading').textContent = `${inferredName} · Automatically inferred`;
 
   getElement('lblSelectedUnits').textContent =
-    `${selectedFloor.replace('_', ' ')} · Units consumed`;
+    `${selectedFloor === 'GND_Floor' ? 'Ground floor' : 'First floor'} · Units consumed`;
 
   getElement('lblInferredUnits').textContent =
-    `${inferredFloor.replace('_', ' ')} · Units (inferred)`;
+    `${inferredName} · Units (inferred)`;
 
   const totalUnits = readNumber('in_units');
   const selectedUnits = readNumber('selectedHouseUnits');
@@ -674,8 +797,10 @@ function calculateBill() {
     if (mode === 'split') {
       const currentReading = getElement('subCurr').value.trim();
 
-      const scannedFAC = state.tempScannedData?.fac;
-      const scannedOthers = state.tempScannedData?.others;
+      const scanned = state.tempScannedData || {};
+      const scannedFAC = scanned.fac;
+      const enteredOthers = readNumber('in_split_others');
+      const scannedOthers = enteredOthers ?? scanned.others ?? 0;
 
       state.lastCalc = computeBillSplit({
         total: readNumber('in_total'),
@@ -698,19 +823,18 @@ function calculateBill() {
 
         // computeBillSplit validates this informational argument as non-negative.
         // The signed OCR value is preserved separately in billDetails below.
-        others:
-          scannedOthers === null || scannedOthers === undefined || !Number.isFinite(Number(scannedOthers))
-            ? 0
-            : Math.abs(Number(scannedOthers))
+        others: Number.isFinite(Number(scannedOthers))
+          ? Math.abs(Number(scannedOthers))
+          : 0
       });
 
-      const scanned = state.tempScannedData || {};
       const billDetails = {
         fc: readNumber('in_fc'),
         ec: readNumber('in_split_ec') ?? scanned.ec ?? null,
         fac: readNumber('in_split_fac') ?? scanned.fac ?? null,
         tax: readNumber('in_split_tax') ?? scanned.tax ?? null,
-        others: readNumber('in_split_others') ?? scanned.others ?? null,
+        // Preserve the entered or OCR-scanned signed amount; missing Others is zero.
+        others: enteredOthers ?? scanned.others ?? 0,
         validationRows: state.tempScannedData ? updateOCRValidations().validationRows : []
       };
       state.lastCalc.billDetails = billDetails;
@@ -720,6 +844,9 @@ function calculateBill() {
       throw new Error('Use the live tax calculator fields to calculate tax values.');
     }
 
+    // Any new calculation invalidates a previously generated report.
+    state.reportGenerated = false;
+    getElement('navReport').disabled = true;
     renderSummaryCards(state.lastCalc);
 
     renderCharts(
@@ -730,7 +857,7 @@ function calculateBill() {
     );
 
     getElement('navResults').disabled = false;
-    getElement('navReport').disabled = state.lastCalc.mode !== 'split';
+    getElement('navReport').disabled = true;
     getElement('btnOpenReportModal').classList.toggle('hidden', state.lastCalc.mode !== 'split');
 
     showView('view-results');
@@ -747,62 +874,96 @@ function calculateBill() {
 function renderSummaryCards(calc) {
   if (calc.mode === 'tax') {
     getElement('summaryOutput').innerHTML =
-      '<div class="stat-box">' +
-        '<small>Energy Charge (EC)</small>' +
-        '<div style="font-size:1.3rem;font-weight:700;">₹' +
-          calc.ec.toFixed(2) +
-        '</div>' +
-      '</div>' +
-
-      '<div class="stat-box">' +
-        '<small>Tax Percentage</small>' +
-        '<div style="font-size:1.3rem;font-weight:700;">' +
-          calc.taxPct.toFixed(2) +
-          '%' +
-        '</div>' +
-      '</div>' +
-
-      '<div class="stat-box">' +
-        '<small>Tax Amount</small>' +
-        '<div style="font-size:1.3rem;font-weight:700;">₹' +
-          calc.taxAmount.toFixed(2) +
-        '</div>' +
-      '</div>';
-
+      `<div class="stat-box"><small>Energy Charge (EC)</small><div class="result-main-value">${formatCurrency(calc.ec)}</div></div>
+       <div class="stat-box"><small>Tax Percentage</small><div class="result-main-value">${calc.taxPct.toFixed(2)}%</div></div>
+       <div class="stat-box"><small>Tax Amount</small><div class="result-main-value">${formatCurrency(calc.taxAmount)}</div></div>`;
+    getElement('insightsDetails').innerHTML = '';
     return;
   }
 
+  const money = value => value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value))
+    ? `${Number(value) < 0 ? '−' : ''}₹${Math.abs(Number(value)).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '—';
+  const first = calc.selectedFloor === 'First_Floor'
+    ? { units: calc.selectedUnits, payable: calc.selectedTotal, variable: calc.selectedVariable }
+    : { units: calc.inferredUnits, payable: calc.inferredTotal, variable: calc.inferredVariable };
+  const ground = calc.selectedFloor === 'GND_Floor'
+    ? { units: calc.selectedUnits, payable: calc.selectedTotal, variable: calc.selectedVariable }
+    : { units: calc.inferredUnits, payable: calc.inferredTotal, variable: calc.inferredVariable };
+  const pct = units => calc.units > 0 ? units / calc.units * 100 : null;
+  const effective = (payable, units) => units > 0 ? payable / units : null;
+  const diff = Math.abs(first.units - ground.units);
+  const more = first.units > ground.units ? 'First Floor' : ground.units > first.units ? 'Ground Floor' : null;
+  const comparison = more
+    ? `${more} consumed ${diff.toLocaleString('en-IN')} more ${diff === 1 ? 'unit' : 'units'} than ${more === 'First Floor' ? 'Ground Floor' : 'First Floor'}.`
+    : 'Both floors consumed equal electricity.';
+  const combined = calc.selectedTotal + calc.inferredTotal;
+  const allocationDifference = combined - calc.total;
+  const reconciled = Math.abs(allocationDifference) <= 0.02;
+  const bill = calc.billDetails || {};
+  const componentRows = [
+    ['Fixed Charge (FC)', calc.fc],
+    ['Energy Charge (EC)', bill.ec],
+    ['FAC', bill.fac],
+    ['Tax', bill.tax],
+    ['Others', bill.others]
+  ];
+  const positiveComponents = componentRows.filter(([, value]) => Number.isFinite(Number(value)) && Number(value) > 0);
+  const positiveComponentTotal = positiveComponents.reduce((sum, [, value]) => sum + Number(value), 0);
+  const negativeOthers = Number.isFinite(Number(bill.others)) && Number(bill.others) < 0 ? Number(bill.others) : null;
+  const variableBill = calc.total - calc.fc;
   getElement('summaryOutput').innerHTML =
-    '<div class="stat-box floor-result-card ' + (calc.selectedFloor === 'GND_Floor' ? 'ground-floor-card' : 'first-floor-card') + '">' +
-      '<small class="result-card-heading"><span>' +
-        (calc.selectedFloor === 'GND_Floor' ? 'Ground Floor' : 'First Floor') +
-        '</span><span>(' + calc.selectedUnits + ' units)</span></small>' +
-      '<div style="font-size:1.3rem;font-weight:700;">₹' +
-        calc.selectedTotal.toFixed(2) +
-      '</div>' +
-    '</div>' +
+    `<div class="stat-box floor-result-card first-floor-card"><small class="result-card-heading">First Floor · ${first.units.toLocaleString('en-IN')} units</small><div class="result-main-value">${money(first.payable)}</div></div>
+     <div class="stat-box floor-result-card ground-floor-card"><small class="result-card-heading">Ground Floor · ${ground.units.toLocaleString('en-IN')} units</small><div class="result-main-value">${money(ground.payable)}</div></div>
+     <div class="stat-box insight-variable-card"><small class="result-card-heading">Total bill payable</small><div class="result-main-value">${money(calc.total)}</div></div>
+     <div class="stat-box insight-fixed-card"><small class="result-card-heading">Total meter consumption</small><div class="result-main-value">${calc.units.toLocaleString('en-IN')} units</div></div>`;
+  getElement('insightsDetails').innerHTML = `
+    <section class="insight-section"><div class="insight-section-heading"><span class="eyebrow">SECTION A</span><h3>Overall bill summary</h3></div>
+      <div class="insight-metric-grid">
+        <div><span>Total variable bill</span><strong>${money(variableBill)}</strong></div>
+        <div><span>Total fixed charge</span><strong>${money(calc.fc)}</strong></div>
+        <div><span>Fixed share per floor</span><strong>${money(calc.fixedShareEach)}</strong></div>
+        <div><span>Variable rate per unit</span><strong>${money(calc.netRatePerUnit)} / unit</strong></div>
+      </div>
+    </section>
+    <section class="insight-section"><div class="insight-section-heading"><span class="eyebrow">SECTION B</span><h3>Floor-wise consumption</h3></div>
+      <div class="floor-insight-grid">
+        <article class="floor-insight first-floor-insight"><h4>First Floor</h4><div class="insight-metric-grid">
+          <div><span>Units consumed</span><strong>${first.units.toLocaleString('en-IN')}</strong></div>
+          <div><span>Share of consumption</span><strong>${pct(first.units) === null ? '—' : `${pct(first.units).toFixed(2)}%`}</strong></div>
+          <div><span>Final payable</span><strong>${money(first.payable)}</strong></div>
+          <div><span>Effective cost / unit</span><strong>${effective(first.payable, first.units) === null ? '—' : `${money(effective(first.payable, first.units))} / unit`}</strong></div>
+        </div></article>
+        <article class="floor-insight ground-floor-insight"><h4>Ground Floor</h4><div class="insight-metric-grid">
+          <div><span>Units consumed</span><strong>${ground.units.toLocaleString('en-IN')}</strong></div>
+          <div><span>Share of consumption</span><strong>${pct(ground.units) === null ? '—' : `${pct(ground.units).toFixed(2)}%`}</strong></div>
+          <div><span>Final payable</span><strong>${money(ground.payable)}</strong></div>
+          <div><span>Effective cost / unit</span><strong>${effective(ground.payable, ground.units) === null ? '—' : `${money(effective(ground.payable, ground.units))} / unit`}</strong></div>
+        </div></article>
+      </div>
+    </section>
+    <section class="insight-section"><div class="insight-section-heading"><span class="eyebrow">SECTION C</span><h3>Consumption comparison</h3></div>
+      <div class="consumption-comparison"><div><span>First Floor</span><strong>${first.units.toLocaleString('en-IN')} units</strong></div><div><span>Ground Floor</span><strong>${ground.units.toLocaleString('en-IN')} units</strong></div><div><span>Difference</span><strong>${diff.toLocaleString('en-IN')} units</strong></div><div><span>Difference / total</span><strong>${calc.units > 0 ? `${(diff / calc.units * 100).toFixed(2)}%` : '—'}</strong></div></div>
+      <p class="insight-callout">${comparison}</p>
+    </section>
+    <section class="insight-section"><div class="insight-section-heading"><span class="eyebrow">SECTION D</span><h3>Bill composition</h3></div>
+      <div class="composition-visual" aria-label="Positive bill components shown proportionally; negative Others is shown separately as a deduction">
+        ${positiveComponents.map(([label,value]) => `<span title="${label}: ${money(value)}" style="width:${positiveComponentTotal > 0 ? Number(value) / positiveComponentTotal * 100 : 0}%"></span>`).join('')}
+      </div>
+      <div class="composition-legend">${positiveComponents.map(([label,value]) => `<span>${label}: ${money(value)}</span>`).join('')}</div>
+      ${negativeOthers !== null ? `<p class="composition-deduction">Others deduction / adjustment: ${money(negativeOthers)}</p>` : ''}
+      <div class="bill-composition-list">${componentRows.map(([label,value]) => `<div class="composition-row"><span>${label}${label === 'Others' && Number(value) < 0 ? ' · deduction / adjustment' : ''}</span><strong>${money(value)}</strong></div>`).join('')}
+      <div class="composition-row"><span>Variable Bill (TOTAL − FC)</span><strong>${money(variableBill)}</strong></div><div class="composition-row composition-total"><span>Total Bill Payable</span><strong>${money(calc.total)}</strong></div></div>
+    </section>
+    <section class="insight-section"><div class="insight-section-heading"><span class="eyebrow">SECTION E</span><h3>Bill distribution</h3></div>
+      <div class="distribution-bar" role="img" aria-label="First Floor and Ground Floor payable distribution"><span class="distribution-first" style="width:${calc.total ? Math.max(0, first.payable / calc.total * 100) : 0}%"></span><span class="distribution-ground" style="width:${calc.total ? Math.max(0, ground.payable / calc.total * 100) : 0}%"></span></div>
+      <div class="distribution-legend"><span class="first-legend">First Floor · ${money(first.payable)}</span><span class="ground-legend">Ground Floor · ${money(ground.payable)}</span></div>
+      <div class="insight-metric-grid"><div><span>Fixed share per floor</span><strong>${money(calc.fixedShareEach)}</strong></div><div><span>First Floor variable share</span><strong>${money(first.variable)}</strong></div><div><span>Ground Floor variable share</span><strong>${money(ground.variable)}</strong></div></div>
+    </section>
+    <section class="insight-section"><div class="insight-section-heading"><span class="eyebrow">SECTION F</span><h3>Bill allocation reconciliation</h3></div>
+      <div class="reconciliation-status ${reconciled ? 'is-reconciled' : 'not-reconciled'}">${reconciled ? 'Allocation reconciled' : 'Allocation does not reconcile'}</div>
+      <div class="insight-metric-grid"><div><span>First Floor payable</span><strong>${money(first.payable)}</strong></div><div><span>Ground Floor payable</span><strong>${money(ground.payable)}</strong></div><div><span>Combined payable</span><strong>${money(combined)}</strong></div><div><span>Difference from total bill</span><strong>${money(allocationDifference)}</strong></div></div>
+    </section>`;
 
-    '<div class="stat-box floor-result-card ' + (calc.inferredFloor === 'GND_Floor' ? 'ground-floor-card' : 'first-floor-card') + '">' +
-      '<small class="result-card-heading"><span>' +
-        (calc.inferredFloor === 'GND_Floor' ? 'Ground Floor' : 'First Floor') +
-        '</span><span>(' + calc.inferredUnits + ' units · Inferred)</span></small>' +
-      '<div style="font-size:1.3rem;font-weight:700;">₹' +
-        calc.inferredTotal.toFixed(2) +
-      '</div>' +
-    '</div>' +
-
-    '<div class="stat-box insight-variable-card">' +
-      '<small class="result-card-heading">Variable bill<br><span>TOTAL − FC</span></small>' +
-      '<div style="font-size:1.3rem;font-weight:700;">₹' + (calc.total - calc.fc).toFixed(2) + '</div>' +
-    '</div>' +
-    '<div class="stat-box insight-fixed-card">' +
-      '<small class="result-card-heading">Fixed share per floor<br><span>FC ÷ 2</span></small>' +
-      '<div style="font-size:1.3rem;font-weight:700;">₹' + calc.fixedShareEach.toFixed(2) + '</div>' +
-    '</div>' +
-    '<div class="stat-box insight-rate-card">' +
-      '<small class="result-card-heading">Variable rate<br><span>Per unit</span></small>' +
-      '<div style="font-size:1.3rem;font-weight:700;">₹' + calc.netRatePerUnit.toFixed(2) + ' / unit</div>' +
-    '</div>';
 }
 
 // --------------------------------------------------
@@ -862,6 +1023,7 @@ function confirmReport() {
 
     getElement('calendarModal').classList.add('hidden');
 
+    state.reportGenerated = true;
     getElement('navReport').disabled = false;
 
     showView('view-report');
@@ -897,6 +1059,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
   getElement('billingMonthInput').value = localDate.month;
   getElement('issueDateInput').value = localDate.date;
+
+  ['in_total', 'in_split_others'].forEach(id => {
+    getElement(id).addEventListener('input', updateBeforeDeductionPreview);
+  });
+  updateBeforeDeductionPreview();
 
   // Navigation.
   document.querySelectorAll('.nav-btn').forEach(button => {
@@ -938,10 +1105,9 @@ document.addEventListener('DOMContentLoaded', () => {
   getElement('btnVerifyYes').addEventListener('click', approveExtractedData);
 
   getElement('btnVerifyNo').addEventListener('click', () => {
+    // Rejecting OCR starts a clean Manual session. The user must explicitly
+    // continue from the Manual intro before Calculator unlocks.
     setEntryMode('manual');
-    getElement('navCalc').disabled = false;
-    applyModeConstraints();
-    showView('view-calc');
   });
 
   OCR_REVIEW_FIELDS.map(field => field.id).forEach(id => {
@@ -987,8 +1153,8 @@ document.addEventListener('DOMContentLoaded', () => {
     getElement(id).addEventListener('input', () => {
       const previous = readNumber('subPrev');
       const current = readNumber('subCurr');
-      if (previous !== null && current !== null && current >= previous) getElement('selectedHouseUnits').value = current - previous;
-      else getElement('selectedHouseUnits').value = '';
+      getElement('selectedHouseUnits').value =
+        previous !== null && current !== null && current >= previous ? current - previous : '';
       updateFloorLabelsAndUnits();
     });
   });
@@ -1006,6 +1172,25 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   document.querySelectorAll('[data-tax-output]').forEach(button => {
     button.addEventListener('click', () => selectTaxOutput(button.dataset.taxOutput));
+  });
+
+  // Enter dismisses the mobile keyboard in direct-units entry mode.
+  // It does not move focus to or activate the Calculate button.
+  getElement('selectedHouseUnits').addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || getElement('submeterEntryMode').value !== 'direct') {
+      return;
+    }
+
+    event.preventDefault();
+    getElement('selectedHouseUnits').blur();
+  });
+
+  // Enter in the final Net Cons field dismisses the keyboard without
+  // submitting or triggering any other action.
+  getElement('ocr_netCons').addEventListener('keydown', event => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    getElement('ocr_netCons').blur();
   });
 
   // Calculate.
@@ -1040,23 +1225,27 @@ document.addEventListener('DOMContentLoaded', () => {
     shareReport
   );
 
-  // OCR model lifecycle. sessionStorage remembers the tab session, while the
-  // actual engine is initialized again after a hard refresh (JS memory is reset).
+
+  // This card reports model readiness only. Scan-stage/provider updates live
+  // beside the progress bar and never change the model-ready/error styling.
   const wasReadyInTab = sessionStorage.getItem('unitshare_ocr_model_ready') === '1';
   getElement('modelStatusText').textContent = wasReadyInTab
-    ? 'Model files were prepared earlier in this tab. Reinitializing the browser engine…'
+    ? 'Reinitializing PP-OCRv6 Tiny for this browser tab…'
     : 'Preparing PP-OCRv6 Tiny for this browser tab.';
   warmupPaddleOCR().then(() => {
     sessionStorage.setItem('unitshare_ocr_model_ready', '1');
+    const card = getElement('modelStatusCard');
+    card.classList.remove('model-error');
+    card.classList.add('model-ready');
     getElement('modelStatusTitle').textContent = 'PaddleOCR model ready';
     getElement('modelStatusText').textContent = 'PP-OCRv6 Tiny · Engine initialized for this page. Ready to scan.';
     getElement('modelStatusTag').textContent = 'READY';
-    getElement('modelStatusCard').classList.add('model-ready');
     getElement('ocrPoweredTag').classList.add('ocr-model-ready');
   }).catch(error => {
     getElement('modelStatusTitle').textContent = 'OCR model could not load';
-    getElement('modelStatusText').textContent = error.message || 'Check your connection and refresh the page.';
+    getElement('modelStatusText').textContent = error.message || 'Neither GPU nor CPU/WASM model could initialize. Check your connection and refresh.';
     getElement('modelStatusTag').textContent = 'OFFLINE';
+    getElement('modelStatusCard').classList.remove('model-ready');
     getElement('modelStatusCard').classList.add('model-error');
     getElement('ocrPoweredTag').classList.remove('ocr-model-ready');
   });
@@ -1083,17 +1272,3 @@ document.addEventListener('DOMContentLoaded', () => {
   setEntryMode('auto');
   applyModeConstraints();
 });
-
-
-
-// Manual mode Field hiding 
-function updateManualModeFields() {
-  const modeDropdown = document.getElementById('entryModeSelect');
-
-  if (!modeDropdown) return;
-
-  const isManual = modeDropdown.value === 'manual';
-
-  document.getElementById('facReferenceField').hidden = isManual;
-  document.getElementById('othersReferenceField').hidden = isManual;
-}

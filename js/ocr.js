@@ -36,9 +36,11 @@ const CONFIG = {
   tieScoreMargin: 12
 };
 
-// Cached engine initialization.
-// The model is loaded once and reused for subsequent scans.
-let paddleOCRPromise = null;
+// Separate cached engines: GPU is always attempted first; CPU/WASM is the
+// fallback. A failed WebGPU instance is disposed before CPU initialization.
+const paddleOCREngines = { webgpu: null, wasm: null };
+const paddleOCRPromises = { webgpu: null, wasm: null };
+let activeOCRBackend = null;
 
 // ==================================================
 // FIELD DEFINITIONS
@@ -155,70 +157,139 @@ function withInitializationTimeout(promise, timeoutMs, message) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timeoutId));
 }
 
-async function loadPaddleOCR() {
-  if (!paddleOCRPromise) {
-    paddleOCRPromise = (async () => {
-      const module = await import(
-        'https://cdn.jsdelivr.net/npm/@paddleocr/paddleocr-js@0.4.2/+esm'
-      );
+async function createPaddleOCREngine(backend) {
+  const module = await import(
+    'https://cdn.jsdelivr.net/npm/@paddleocr/paddleocr-js@0.4.2/+esm'
+  );
 
-      if (!module.PaddleOCR) {
-        throw new Error(
-          'PaddleOCR module could not be initialized.'
-        );
-      }
-
-      const options = {
-        textDetectionModelName: 'PP-OCRv6_tiny_det',
-        textRecognitionModelName: 'PP-OCRv6_tiny_rec',
-        ortOptions: { backend: 'auto' }
-      };
-
-      // Run detection and recognition in PaddleOCR's dedicated worker when
-      // the browser supports the APIs it needs. This keeps inference off the
-      // UI thread so the progress animation and page remain responsive.
-      if (typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined') {
-        try {
-          return await withInitializationTimeout(
-            module.PaddleOCR.create({
-              ...options,
-              worker: true,
-              // PaddleOCR.js 0.4.2 bundles ONNX Runtime Web 1.24.3 in its
-              // worker build. Pin the matching WASM assets and use one thread
-              // so this also works without cross-origin-isolation headers.
-              ortOptions: {
-                backend: 'wasm',
-                wasmPaths: 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.24.3/dist/',
-                numThreads: 1,
-                simd: true
-              }
-            }),
-            15000,
-            'OCR worker initialization timed out.'
-          );
-        } catch (workerError) {
-          console.warn('PaddleOCR worker initialization failed; using the main-thread fallback.', workerError);
-        }
-      }
-
-      return withInitializationTimeout(
-        module.PaddleOCR.create(options),
-        45000,
-        'OCR model initialization timed out. Check your connection and reload the page.'
-      );
-    })().catch(error => {
-      paddleOCRPromise = null;
-      throw error;
-    });
+  if (!module.PaddleOCR) {
+    throw new Error('PaddleOCR module could not be initialized.');
   }
 
-  return paddleOCRPromise;
+  // Match V6's proven automatic provider selection for the primary engine.
+  // Do not force WebGPU: ONNX Runtime can select the supported provider and
+  // avoid the aggressive allocations seen with a forced WebGPU session.
+  const options = {
+    textDetectionModelName: 'PP-OCRv6_tiny_det',
+    textRecognitionModelName: 'PP-OCRv6_tiny_rec',
+    ortOptions: backend === 'webgpu'
+      ? { backend: 'auto' }
+      : {
+          backend: 'wasm',
+          wasmPaths: 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.24.3/dist/',
+          numThreads: 1,
+          simd: true
+        }
+  };
+
+  // Keep the GPU/auto attempt on the main thread. PaddleOCR.js worker mode
+  // forces the WASM worker path and therefore is not used for GPU selection.
+  if (backend === 'wasm' && typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined') {
+    try {
+      return await withInitializationTimeout(
+        module.PaddleOCR.create({ ...options, worker: true }),
+        15000,
+        'OCR CPU/WASM worker initialization timed out.'
+      );
+    } catch (workerError) {
+      console.warn('PaddleOCR WASM worker initialization failed; trying main-thread mode.', workerError);
+    }
+  }
+
+  return withInitializationTimeout(
+    module.PaddleOCR.create(options),
+    backend === 'webgpu' ? 45000 : 45000,
+    `OCR ${backend.toUpperCase()} model initialization timed out.`
+  );
 }
 
-// Preload the OCR engine as soon as the application opens.
-// The engine instance is cached for the lifetime of this page module.
-export async function warmupPaddleOCR() {
-  return loadPaddleOCR();
+function detectOCRProvider(engine, runtime = null) {
+  // Inspect reported values, not JSON property names. A field named `gpu`
+  // or a device capability flag must not be mistaken for the provider used.
+  const values = [];
+  const collectValues = value => {
+    if (typeof value === 'string') values.push(value);
+    else if (Array.isArray(value)) value.forEach(collectValues);
+    else if (value && typeof value === 'object') Object.values(value).forEach(collectValues);
+  };
+  try { collectValues(engine?.getInitializationSummary?.()); }
+  catch (error) { console.debug('Could not read OCR initialization summary.', error); }
+  collectValues(runtime);
+  const value = values.join(' ').toLowerCase();
+  if (/webgpu|\bgpu\b/.test(value)) return 'webgpu';
+  if (/wasm|\bcpu\b/.test(value)) return 'wasm';
+  return 'auto';
+}
+
+async function loadPaddleOCR(backend = 'webgpu') {
+  if (!paddleOCRPromises[backend]) {
+    paddleOCRPromises[backend] = createPaddleOCREngine(backend)
+      .then(engine => {
+        paddleOCREngines[backend] = engine;
+        activeOCRBackend = backend;
+        return engine;
+      })
+      .catch(error => {
+        paddleOCRPromises[backend] = null;
+        paddleOCREngines[backend] = null;
+        throw error;
+      });
+  }
+  return paddleOCRPromises[backend];
+}
+
+async function disposePaddleOCREngine(backend) {
+  const engine = paddleOCREngines[backend];
+  paddleOCREngines[backend] = null;
+  paddleOCRPromises[backend] = null;
+  if (activeOCRBackend === backend) activeOCRBackend = null;
+  if (engine && typeof engine.dispose === 'function') {
+    try { await engine.dispose(); }
+    catch (error) { console.warn(`Could not dispose ${backend} OCR engine cleanly.`, error); }
+  }
+}
+
+// Preload using V6's automatic provider selection. WebGPU is preferred by
+// ONNX Runtime when available; otherwise the runtime can select WASM.
+export async function warmupPaddleOCR(onStatus) {
+  const notify = (backend, message, fallbackReason = null) => {
+    if (typeof onStatus === 'function') onStatus({ backend, message, fallbackReason });
+  };
+  // Check for an actual adapter, not just the presence of navigator.gpu.
+  // Some mobile browsers expose the API but cannot provide an adapter.
+  let gpuAdapterAvailable = false;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.gpu && typeof navigator.gpu.requestAdapter === 'function') {
+      const adapter = await navigator.gpu.requestAdapter();
+      gpuAdapterAvailable = Boolean(adapter);
+    }
+  } catch (error) {
+    console.debug('WebGPU adapter check was unavailable; using CPU/WASM.', error);
+  }
+  if (!gpuAdapterAvailable) {
+    const reason = 'This browser/device does not provide a usable WebGPU adapter. CPU/WASM is being used instead.';
+    notify('wasm', 'CPU/WASM fallback selected.', reason);
+    await loadPaddleOCR('wasm');
+    return { backend: 'wasm', fallbackReason: reason };
+  }
+  try {
+    notify('auto', 'Selecting GPU-first OCR provider · V6 automatic backend.');
+    const engine = await loadPaddleOCR('webgpu');
+    const actual = detectOCRProvider(engine);
+    const backend = actual === 'auto' ? 'auto' : actual;
+    notify(backend, backend === 'webgpu'
+      ? 'GPU provider initialized · WebGPU.'
+      : backend === 'wasm'
+        ? 'Automatic provider selected CPU/WASM.'
+        : 'GPU-first automatic provider initialized; confirming provider during inference.');
+    return { backend, fallbackReason: null };
+  } catch (gpuError) {
+    const reason = gpuError?.message || 'GPU-first initialization failed.';
+    console.warn('GPU-first OCR initialization failed; preparing CPU/WASM fallback.', gpuError);
+    notify('wasm', 'GPU initialization failed · Switching to CPU/WASM.', reason);
+    await loadPaddleOCR('wasm');
+    return { backend: 'wasm', fallbackReason: reason };
+  }
 }
 
 // ==================================================
@@ -2106,7 +2177,7 @@ function buildFieldResults(data, evidence, checks) {
 // MAIN SCANNER
 // ==================================================
 
-export async function scanElectricityBill(file, onProgress) {
+async function scanElectricityBillWithBackend(file, onProgress, backend) {
   if (!file) {
     throw new Error('Please select a bill image.');
   }
@@ -2128,9 +2199,11 @@ export async function scanElectricityBill(file, onProgress) {
     total: 0
   };
 
+  let actualBackend = backend;
   const report = (percent, details) => {
     if (typeof onProgress === 'function') {
-      onProgress(percent, details);
+      const engineLabel = actualBackend === 'webgpu' ? 'GPU · WebGPU' : actualBackend === 'wasm' ? 'CPU · WASM' : 'GPU-first · Auto provider';
+      onProgress(percent, { ...details, backend: actualBackend, engineLabel });
     }
   };
 
@@ -2157,7 +2230,11 @@ export async function scanElectricityBill(file, onProgress) {
 
     let phaseStartedAt = getTime();
 
-    const ocr = await loadPaddleOCR();
+    const ocr = await loadPaddleOCR(backend);
+    // An explicitly created WASM engine must never be relabelled GPU from
+    // unrelated runtime metadata returned by a later recognition pass.
+    actualBackend = backend === 'wasm' ? 'wasm' : detectOCRProvider(ocr);
+    report(3, { stage: 'engine', message: actualBackend === 'webgpu' ? 'Using GPU · WebGPU.' : actualBackend === 'wasm' ? 'Using CPU · WASM.' : 'GPU-first automatic provider selected; checking runtime.' });
 
     timings.initialization = Math.round(
       getTime() - phaseStartedAt
@@ -2224,6 +2301,11 @@ export async function scanElectricityBill(file, onProgress) {
       const [data] = await ocr.predict(
         images[imageIndex]
       );
+      const reportedProvider = backend === 'wasm' ? 'wasm' : detectOCRProvider(ocr, data?.runtime);
+      if (reportedProvider !== 'auto') {
+        actualBackend = reportedProvider;
+        report(5 + Math.round((imageIndex / initialPasses) * 70), { stage: 'recognition', message: actualBackend === 'webgpu' ? 'Using GPU · WebGPU.' : 'Using CPU · WASM.' });
+      }
 
       if (!data) {
         throw new Error(
@@ -2482,6 +2564,8 @@ export async function scanElectricityBill(file, onProgress) {
       ...recovered.data,
 
       engine: 'PaddleOCR.js PP-OCRv6 Tiny',
+      executionBackend: actualBackend,
+      executionEngine: actualBackend === 'webgpu' ? 'GPU · WebGPU' : actualBackend === 'wasm' ? 'CPU · WASM' : 'GPU-first · Auto provider',
 
       fields,
 
@@ -2640,5 +2724,51 @@ export async function scanElectricityBill(file, onProgress) {
         error?.message || 'Unknown OCR error.'
       }`
     );
+  }
+}
+
+
+// GPU-first public entry point. A GPU inference failure invalidates the entire
+// partial run, disposes the lost engine, and reruns the same image from scratch
+// on CPU/WASM. There is never simultaneous CPU/GPU OCR execution.
+export async function scanElectricityBill(file, onProgress) {
+  const emit = (percent, details) => {
+    if (typeof onProgress === 'function') onProgress(percent, details);
+  };
+
+  let preferredBackend = activeOCRBackend || 'webgpu';
+  if (preferredBackend === 'wasm') {
+    try {
+      const result = await scanElectricityBillWithBackend(file, onProgress, 'wasm');
+      return result;
+    } catch (error) {
+      throw error;
+    }
+  }
+
+  try {
+    emit(1, { stage: 'engine', backend: 'webgpu', engineLabel: 'GPU · WebGPU', message: 'Starting GPU-accelerated OCR...' });
+    const result = await scanElectricityBillWithBackend(file, onProgress, 'webgpu');
+    return result;
+  } catch (gpuError) {
+    console.error('GPU OCR failed; falling back to CPU/WASM and restarting the scan.', gpuError);
+    await disposePaddleOCREngine('webgpu');
+    const reason = gpuError?.message || 'GPU inference failed.';
+    emit(3, {
+      stage: 'fallback',
+      backend: 'wasm',
+      engineLabel: 'CPU · WASM',
+      fallbackReason: reason,
+      message: 'GPU failed · Switching to CPU/WASM. Restarting bill scan...'
+    });
+    try {
+      await loadPaddleOCR('wasm');
+    } catch (cpuInitError) {
+      throw new Error(`GPU failed (${reason}); CPU/WASM fallback could not initialize: ${cpuInitError?.message || 'Unknown error.'}`);
+    }
+    const result = await scanElectricityBillWithBackend(file, onProgress, 'wasm');
+    result.gpuFallback = true;
+    result.gpuFallbackReason = reason;
+    return result;
   }
 }
